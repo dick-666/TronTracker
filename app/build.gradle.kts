@@ -20,9 +20,16 @@ android {
         buildConfigField("String", "TRONGRID_API_KEY", "\"\"")
     }
 
-    buildTypes {
+buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+            )
+            // Подпись отладочным ключом: для личной установки на свой телефон достаточно.
+            // Без подписи release-APK не установится.
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 
