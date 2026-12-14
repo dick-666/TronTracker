@@ -1,3 +1,4 @@
 <resources>
-    <style name="Theme.TronTracker" parent="android:Theme.Material.Light.NoActionBar" />
+    <!-- AppCompat-тема нужна для диалога биометрии на старых версиях Android -->
+    <style name="Theme.TronTracker" parent="Theme.AppCompat.DayNight.NoActionBar" />
 </resources>
