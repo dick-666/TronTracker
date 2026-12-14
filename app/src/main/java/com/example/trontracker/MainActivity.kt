@@ -1,13 +1,14 @@
 package com.example.trontracker
 
 import android.content.ActivityNotFoundException
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.net.Uri
 import android.os.Bundle
-import android.os.SystemClock
 import android.widget.Toast
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -19,6 +20,7 @@ import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_WEAK
 import androidx.biometric.BiometricManager.Authenticators.DEVICE_CREDENTIAL
 import androidx.biometric.BiometricPrompt
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -27,13 +29,19 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material3.AlertDialog
@@ -53,7 +61,6 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -74,8 +81,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlinx.coroutines.delay
 import java.math.BigDecimal
 import java.math.RoundingMode
 import java.text.DecimalFormat
@@ -88,15 +99,19 @@ class MainActivity : AppCompatActivity() {
 
     private val vm: WalletsViewModel by viewModels()
 
-    private var unlocked by mutableStateOf(false)
     private var authenticating = false
-    private var skipRelock = false
-    private var lastStop = 0L
 
     private lateinit var prompt: BiometricPrompt
     private lateinit var promptInfo: BiometricPrompt.PromptInfo
 
     private val authenticators = BIOMETRIC_WEAK or DEVICE_CREDENTIAL
+
+    /** Приложение блокируется только когда гаснет экран телефона. */
+    private val screenOffReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            vm.setUnlocked(false)
+        }
+    }
 
     private val exportLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("text/csv")
@@ -110,13 +125,20 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
+        ContextCompat.registerReceiver(
+            this,
+            screenOffReceiver,
+            IntentFilter(Intent.ACTION_SCREEN_OFF),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+
         prompt = BiometricPrompt(
             this,
             ContextCompat.getMainExecutor(this),
             object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
                     authenticating = false
-                    unlocked = true
+                    vm.setUnlocked(true)
                 }
 
                 override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
@@ -135,16 +157,11 @@ class MainActivity : AppCompatActivity() {
             MaterialTheme(
                 colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()
             ) {
+                val unlocked by vm.unlocked.collectAsStateWithLifecycle()
                 if (unlocked) {
                     TrackerScreen(
-                        onExport = {
-                            skipRelock = true
-                            exportLauncher.launch("tron-wallets.csv")
-                        },
-                        onImport = {
-                            skipRelock = true
-                            importLauncher.launch(arrayOf("*/*"))
-                        },
+                        onExport = { exportLauncher.launch("tron-wallets.csv") },
+                        onImport = { importLauncher.launch(arrayOf("*/*")) },
                     )
                 } else {
                     LockScreen(onUnlock = ::authenticate)
@@ -155,17 +172,12 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
-        // Возврат в приложение после паузы дольше LOCK_AFTER_MS требует повторного входа.
-        if (unlocked && !skipRelock && SystemClock.elapsedRealtime() - lastStop > LOCK_AFTER_MS) {
-            unlocked = false
-        }
-        skipRelock = false
-        if (!unlocked) authenticate()
+        if (!vm.unlocked.value) authenticate()
     }
 
-    override fun onStop() {
-        super.onStop()
-        lastStop = SystemClock.elapsedRealtime()
+    override fun onDestroy() {
+        unregisterReceiver(screenOffReceiver)
+        super.onDestroy()
     }
 
     private fun authenticate() {
@@ -178,14 +190,10 @@ class MainActivity : AppCompatActivity() {
             BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED -> {
                 // На телефоне нет ни биометрии, ни PIN/пароля — защитить нечем.
                 Toast.makeText(this, "Блокировка экрана не настроена, вход без защиты", Toast.LENGTH_LONG).show()
-                unlocked = true
+                vm.setUnlocked(true)
             }
             else -> Toast.makeText(this, "Проверка личности недоступна на этом устройстве", Toast.LENGTH_LONG).show()
         }
-    }
-
-    private companion object {
-        const val LOCK_AFTER_MS = 30_000L
     }
 }
 
@@ -214,6 +222,10 @@ private const val ColUsdt = 0.22f
 private const val ColEnergy = 0.32f
 private const val ColComment = 0.22f
 
+private val Green = Color(0xFF2E9E5B)
+private val Amber = Color(0xFFC77700)
+private val Red = Color(0xFFD64545)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TrackerScreen(
@@ -223,39 +235,38 @@ fun TrackerScreen(
 ) {
     val state by vm.state.collectAsStateWithLifecycle()
     var showAdd by remember { mutableStateOf(false) }
+    var showNet by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<WalletRow?>(null) }
     var actionsFor by remember { mutableStateOf<String?>(null) }
-    var menuOpen by remember { mutableStateOf(false) }
     val snackbar = remember { SnackbarHostState() }
 
     LaunchedEffect(Unit) {
         vm.events.collect { snackbar.showSnackbar(it) }
     }
 
+    // Пока приложение на экране: раз в минуту проверяем связь и обновляем «протухшие» (старше 10 минут) строки.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(lifecycleOwner) {
+        vm.awaitLoaded()
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                vm.checkNetwork()
+                vm.refreshStale()
+                delay(60_000)
+            }
+        }
+    }
+
     Scaffold(
         topBar = {
-            TopAppBar(
-                title = { Text("Tron Tracker") },
-                actions = {
-                    Box {
-                        IconButton(onClick = { menuOpen = true }) {
-                            Text("⋮", fontSize = 22.sp, fontWeight = FontWeight.Bold)
-                        }
-                        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                            DropdownMenuItem(
-                                text = { Text("Экспорт в CSV") },
-                                onClick = { menuOpen = false; onExport() },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Импорт из CSV") },
-                                onClick = { menuOpen = false; onImport() },
-                            )
-                        }
-                    }
-                },
+            StatusBar(
+                net = state.net,
+                onStatusClick = { showNet = true },
+                onExport = onExport,
+                onImport = onImport,
             )
         },
-        bottomBar = { TotalsBar(state.rows, state.lastUpdated) },
+        bottomBar = { TotalsBar(state.rows) },
         floatingActionButton = {
             SmallFloatingActionButton(onClick = { showAdd = true }, shape = CircleShape) {
                 Icon(Icons.Default.Add, contentDescription = "Добавить кошелёк")
@@ -306,6 +317,16 @@ fun TrackerScreen(
         )
     }
 
+    if (showNet) {
+        NetDialog(
+            net = state.net,
+            onRecheck = vm::checkNetwork,
+            onAddNode = vm::addNode,
+            onRemoveNode = vm::removeNode,
+            onDismiss = { showNet = false },
+        )
+    }
+
     editing?.let { row ->
         EditDialog(
             row = row,
@@ -326,11 +347,179 @@ fun TrackerScreen(
     }
 }
 
+/** Тонкая строка сверху: статус связи, TCP-пинг до узла, внешний IP и страна, меню. */
 @Composable
-private fun TotalsBar(rows: List<WalletRow>, lastUpdated: Long?) {
+private fun StatusBar(
+    net: NetState,
+    onStatusClick: () -> Unit,
+    onExport: () -> Unit,
+    onImport: () -> Unit,
+) {
+    var menuOpen by remember { mutableStateOf(false) }
+
+    val reachable = net.pings.filter { it.ms != null }
+    val active = net.pings.firstOrNull { it.provider.name == net.activeProvider && it.ms != null }
+        ?: reachable.minByOrNull { it.ms ?: Long.MAX_VALUE }
+    val activeMs = active?.ms
+
+    val dotColor = when {
+        net.pings.isEmpty() -> Color.Gray
+        reachable.isEmpty() -> Red
+        (activeMs ?: Long.MAX_VALUE) > 1500 -> Amber
+        else -> Green
+    }
+    val statusText = when {
+        net.pings.isEmpty() -> "проверка…"
+        reachable.isEmpty() -> "нет связи с узлами"
+        else -> "${active?.provider?.name ?: "—"} ${activeMs ?: 0} мс"
+    }
+    val ipText = net.ip?.let { "${flagEmoji(it.countryCode)} ${it.ip}".trim() } ?: "IP —"
+
+    Row(
+        Modifier.fillMaxWidth().statusBarsPadding().padding(start = 16.dp, end = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Row(
+            Modifier.weight(1f).clickable(onClick = onStatusClick).padding(vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(Modifier.size(8.dp).background(dotColor, CircleShape))
+            Spacer(Modifier.width(8.dp))
+            Text(statusText, fontSize = 12.sp, maxLines = 1)
+            Spacer(Modifier.weight(1f))
+            Text(
+                ipText,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Box {
+            IconButton(onClick = { menuOpen = true }) {
+                Text("⋮", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            }
+            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                DropdownMenuItem(
+                    text = { Text("Экспорт в CSV") },
+                    onClick = { menuOpen = false; onExport() },
+                )
+                DropdownMenuItem(
+                    text = { Text("Импорт из CSV") },
+                    onClick = { menuOpen = false; onImport() },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun NetDialog(
+    net: NetState,
+    onRecheck: () -> Unit,
+    onAddNode: (String) -> String?,
+    onRemoveNode: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var newNode by remember { mutableStateOf("") }
+    var nodeError by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Соединение") },
+        text = {
+            Column(
+                Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                val ip = net.ip
+                if (ip != null) {
+                    Text("IP: ${ip.ip}", fontFamily = FontFamily.Monospace, fontSize = 14.sp)
+                    val country = ip.countryCode?.let {
+                        "${flagEmoji(it)} ${Locale("", it).getDisplayCountry(Locale.getDefault())} ($it)".trim()
+                    } ?: "—"
+                    Text("Страна: $country", fontSize = 14.sp)
+                    ip.isp?.let { Text("Провайдер: $it", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                } else {
+                    Text("IP и страна не определены", fontSize = 14.sp)
+                }
+
+                Text(
+                    "Узлы (TCP-пинг, 3 попытки)",
+                    modifier = Modifier.padding(top = 10.dp),
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp,
+                )
+                if (net.pings.isEmpty()) {
+                    Text(if (net.checking) "Проверяю…" else "Нет данных", fontSize = 13.sp)
+                }
+                net.pings.forEach { ping ->
+                    val isActive = ping.provider.name == net.activeProvider
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            Modifier.size(8.dp).background(
+                                when {
+                                    ping.ms == null -> Red
+                                    ping.ms > 1500 || ping.lost > 0 -> Amber
+                                    else -> Green
+                                },
+                                CircleShape,
+                            )
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                ping.provider.name + if (isActive) "  ← данные отсюда" else "",
+                                fontSize = 14.sp,
+                                fontWeight = if (isActive) FontWeight.Bold else FontWeight.Normal,
+                            )
+                            Text(
+                                when {
+                                    ping.ms != null ->
+                                        "${ping.ms} мс" + if (ping.lost > 0) ", потери ${ping.lost}/3" else ""
+                                    ping.error == "DNS" -> "DNS не резолвится (похоже на блокировку)"
+                                    else -> ping.error ?: "недоступен"
+                                },
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        if (!ping.provider.builtin) {
+                            TextButton(onClick = { onRemoveNode(ping.provider.baseUrl) }) { Text("✕") }
+                        }
+                    }
+                }
+
+                OutlinedTextField(
+                    value = newNode,
+                    onValueChange = { newNode = it; nodeError = null },
+                    label = { Text("Свой узел: https://…") },
+                    singleLine = true,
+                    isError = nodeError != null,
+                    supportingText = nodeError?.let { { Text(it) } },
+                    modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+                )
+                TextButton(onClick = {
+                    val problem = onAddNode(newNode)
+                    if (problem == null) newNode = "" else nodeError = problem
+                }) { Text("Добавить узел") }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onRecheck, enabled = !net.checking) {
+                Text(if (net.checking) "Проверяю…" else "Проверить")
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Закрыть") } },
+    )
+}
+
+@Composable
+private fun TotalsBar(rows: List<WalletRow>) {
     val usdt = rows.mapNotNull { it.usdt }.fold(BigDecimal.ZERO) { a, b -> a.add(b) }
     val available = rows.mapNotNull { it.energyAvailable }.sum()
     val limit = rows.mapNotNull { it.energyLimit }.sum()
+    val lastUpdated = rows.mapNotNull { it.wallet.updatedAt }.maxOrNull()
     val updated = lastUpdated?.let { formatTime(it) } ?: "—"
 
     Surface(Modifier.fillMaxWidth(), tonalElevation = 3.dp) {
@@ -356,7 +545,12 @@ private fun TotalsBar(rows: List<WalletRow>, lastUpdated: Long?) {
 @Composable
 private fun WalletRowItem(row: WalletRow, onClick: () -> Unit, onLongClick: () -> Unit) {
     val address = row.wallet.address
+    val usdt = row.usdt
+    val available = row.energyAvailable
+    val limit = row.energyLimit
     val error = MaterialTheme.colorScheme.error
+    // Значение из кэша, а последнее обновление не удалось — подсвечиваем янтарным.
+    val staleColor = if (row.failed) Amber else Color.Unspecified
 
     Row(
         Modifier
@@ -374,7 +568,7 @@ private fun WalletRowItem(row: WalletRow, onClick: () -> Unit, onLongClick: () -
 
         Text(
             text = when {
-                row.usdt != null -> formatNumber(row.usdt)
+                usdt != null -> formatNumber(usdt)
                 row.failed -> "ошибка"
                 else -> "…"
             },
@@ -382,20 +576,19 @@ private fun WalletRowItem(row: WalletRow, onClick: () -> Unit, onLongClick: () -
             textAlign = TextAlign.End,
             fontSize = 13.sp,
             fontWeight = FontWeight.Medium,
-            color = if (row.usdt == null && row.failed) error else Color.Unspecified,
+            color = if (usdt == null && row.failed) error else staleColor,
         )
 
         Text(
             text = when {
-                row.energyAvailable != null && row.energyLimit != null ->
-                    "${formatNumber(row.energyAvailable)} / ${formatNumber(row.energyLimit)}"
+                available != null && limit != null -> "${formatNumber(available)} / ${formatNumber(limit)}"
                 row.failed -> "ошибка"
                 else -> "…"
             },
             modifier = Modifier.weight(ColEnergy).padding(horizontal = 4.dp),
             textAlign = TextAlign.End,
             fontSize = 13.sp,
-            color = if (row.energyAvailable == null && row.failed) error else Color.Unspecified,
+            color = if (available == null && row.failed) error else staleColor,
         )
 
         Text(
@@ -556,3 +749,11 @@ private fun formatNumber(value: Long): String = formatNumber(BigDecimal.valueOf(
 
 private fun formatTime(millis: Long): String =
     SimpleDateFormat("dd.MM.yyyy HH:mm:ss", Locale.getDefault()).format(Date(millis))
+
+/** Флаг страны из двухбуквенного кода (CN -> 🇨🇳). */
+private fun flagEmoji(code: String?): String {
+    val up = code?.uppercase(Locale.US) ?: return ""
+    if (up.length != 2 || !up.all { it in 'A'..'Z' }) return ""
+    return String(Character.toChars(0x1F1E6 + (up[0] - 'A'))) +
+        String(Character.toChars(0x1F1E6 + (up[1] - 'A')))
+}

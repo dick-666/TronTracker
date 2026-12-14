@@ -17,6 +17,13 @@ object TronAddress {
         return checksum.contentEquals(hash.copyOfRange(0, 4))
     }
 
+    /** 20 байт адреса (без префикса 0x41) в hex — параметр для вызова смарт-контракта. */
+    fun toHex20(address: String): String? {
+        if (!isValid(address)) return null
+        val decoded = decode(address) ?: return null
+        return decoded.copyOfRange(1, 21).joinToString("") { "%02x".format(it) }
+    }
+
     private fun decode(s: String): ByteArray? {
         var num = BigInteger.ZERO
         val base = BigInteger.valueOf(58)
